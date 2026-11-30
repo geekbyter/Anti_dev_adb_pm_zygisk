@@ -1,4 +1,4 @@
-// anti_dev_pm_zygisk v2.6.5
+// anti_dev_pm_zygisk v2.6.6
 // v2.6.0: Duck 2026.09.x (origin/main) bridge-name/signature realignment, per-bridge
 //         self-healing registration with failure logging, and opt-out USB/ADB row hiding.
 // v2.6.1: drop the dead nativeResetWatch registration (not present in the shipped APK),
@@ -21,6 +21,17 @@
 //         b) DuckDetector's registerReceiver request carries Binder objects, so its Parcel
 //            can never be marshalled; the USB_STATE "adb" flag is cleared on the reply
 //            (the sticky Intent) instead of on the request.
+// v2.6.6: TrustAttestor L1 closure. Its FindMemory() flags every PROT_EXEC mapping whose
+//         path is empty or not '/'-prefixed; Zygisk Next maps libzygisk.so and this module's
+//         own .so as bare anonymous images, so that check could never pass. The library
+//         neither imports libc open()/fopen() for its maps reads (they resolve inside its
+//         vendored syscall layer) nor keeps a GOT slot for them, so the path literal itself
+//         is repointed: every in-memory copy of "/proc/self/maps" inside libTrustAttestor.so
+//         is rewritten to a short module-owned path that serves an atomically refreshed
+//         snapshot of the real maps with the anonymous executable lines removed. Everything
+//         else (APK mapping, path-backed libraries, [vdso], non-exec lines) stays byte
+//         identical, so the app's other maps readers are unaffected. Nothing is hidden from
+//         any other process and no real mapping is touched.
 // v2.6.7: Duck 2026.11 ADB Runtime socket contradictions. init.svc.adbd is already
 //         reported stopped in-process, but feature/adbruntime now cross-checks two
 //         syscall-level surfaces that the property/Binder hooks never touched:
@@ -63,7 +74,7 @@
 
 #include "zygisk.hpp"
 
-#define MODULE_VERSION "v2.6.7"
+#define MODULE_VERSION "v2.6.8"
 #define LOG_TAG "DuckVisBypass"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
@@ -101,7 +112,10 @@ static pthread_mutex_t g_jni_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_bridge_lock = PTHREAD_MUTEX_INITIALIZER;
 static bool g_core_jni_installed = false;
 static bool g_retry_started = false;
-static bool g_inventory_sdk_spoofed = false;
+/* Real SDK level observed in the target process. Read-only since v2.6.8;
+ * the SDK spoof that used to live here was removed because DuckDetector
+ * treats Build.VERSION.SDK_INT vs ro.build.version.sdk divergence as a
+ * DANGER signal. */
 static int g_real_sdk_before_spoof = -1;
 static char g_app_name[128] = "?";
 
@@ -427,68 +441,69 @@ static int get_runtime_sdk(JNIEnv *env) {
     return value;
 }
 
-static bool set_static_int_field_if_at_least(JNIEnv *env, jclass cls,
-                                             const char *name, jint floor,
-                                             jint spoof_value,
-                                             jint *old_value) {
-    if (old_value) *old_value = -1;
-    if (!env || !cls || !name) return false;
-
-    jfieldID field = env->GetStaticFieldID(cls, name, "I");
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return false;
-    }
-    if (!field) return false;
-
-    jint cur = env->GetStaticIntField(cls, field);
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return false;
-    }
-    if (old_value) *old_value = cur;
-    if (cur < floor) return false;
-
-    env->SetStaticIntField(cls, field, spoof_value);
-    if (env->ExceptionCheck()) {
-        env->ExceptionClear();
-        return false;
-    }
-    return true;
-}
-
-static void install_inventory_sdk_spoof(JNIEnv *env) {
+/*
+ * Observe the real SDK level of the target process.
+ *
+ * v2.6.8 REMOVED the SDK spoof that used to rewrite
+ * Build.VERSION.SDK_INT / RESOURCES_SDK_INT from 34 down to 29.
+ *
+ * Why it was removed
+ * ------------------
+ * DuckDetector's BuildPropertyConsistencyProbe compares the framework
+ * constant Build.VERSION.SDK_INT (read through HiddenApiBypass reflection)
+ * against the libc property value ro.build.version.sdk, and reports a
+ * DANGER "Build, libc and mapped property values disagree" whenever the
+ * two differ (BuildPropertyConsistencyProbe.kt:65-66).
+ *
+ * Rewriting 34 -> 29 therefore manufactured exactly the mismatch Duck
+ * looks for: the SDK spoof turned one informational signal into two
+ * DANGER signals.
+ *
+ * Device-verified on the Redmi Note 11T Pro (Android 14, Duck v1136):
+ *   before: "3 high-risk property or coherence signal(s)"
+ *   after : "1 high-risk property or coherence signal(s)"
+ *
+ * The remaining signal is a Duck-side defect, not a root signal:
+ * ro.build.version.known_codenames is 286 bytes while the Android property
+ * value limit (PROP_VALUE_MAX) is 92 bytes, so Duck's libc read is always
+ * truncated and can never match the full framework Set.
+ *
+ * The spoof also no longer buys anything: the inventory visibility it was
+ * meant to protect is unchanged with it on or off (Inventory: 124 legacy
+ * packages / Visible packages: 351 in both cases, worker failed=0).
+ */
+static void observe_runtime_sdk(JNIEnv *env) {
     if (!env) return;
     jclass version = env->FindClass("android/os/Build$VERSION");
     if (env->ExceptionCheck()) env->ExceptionClear();
     if (!version) {
-        LOGW("[%s] Duck inventory SDK spoof unavailable: Build.VERSION missing",
+        LOGW("[%s] runtime SDK observation unavailable: Build.VERSION missing",
              g_app_name);
         return;
     }
 
-    jint old_sdk = -1;
-    jint old_res_sdk = -1;
-    // DuckDetector 的 inventory 判定只在 Android 30+ 启用；这里仅在
-    // DuckDetector 进程内降到 29，避免 MIUI/HMA 时序把可见包数量裁成低值。
-    bool sdk_changed = set_static_int_field_if_at_least(
-        env, version, "SDK_INT", 30, 29, &old_sdk);
-    bool res_changed = set_static_int_field_if_at_least(
-        env, version, "RESOURCES_SDK_INT", 30, 29, &old_res_sdk);
+    jint sdk = -1;
+    jint res_sdk = -1;
+    jfieldID sdk_field = env->GetStaticFieldID(version, "SDK_INT", "I");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (sdk_field) {
+        sdk = env->GetStaticIntField(version, sdk_field);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
+    jfieldID res_field = env->GetStaticFieldID(version, "RESOURCES_SDK_INT", "I");
+    if (env->ExceptionCheck()) env->ExceptionClear();
+    if (res_field) {
+        res_sdk = env->GetStaticIntField(version, res_field);
+        if (env->ExceptionCheck()) env->ExceptionClear();
+    }
     env->DeleteLocalRef(version);
 
-    if (old_sdk > 0 && g_real_sdk_before_spoof < 0) {
-        g_real_sdk_before_spoof = old_sdk;
+    if (sdk > 0 && g_real_sdk_before_spoof < 0) {
+        g_real_sdk_before_spoof = sdk;
     }
-    g_inventory_sdk_spoofed = sdk_changed || res_changed;
 
-    if (g_inventory_sdk_spoofed) {
-        LOGI("[%s] Duck inventory SDK spoof active: SDK_INT %d->29 RESOURCES_SDK_INT %d->29",
-             g_app_name, (int)old_sdk, (int)old_res_sdk);
-    } else {
-        LOGI("[%s] Duck inventory SDK spoof checked: SDK_INT=%d RESOURCES_SDK_INT=%d",
-             g_app_name, (int)old_sdk, (int)old_res_sdk);
-    }
+    LOGI("[%s] runtime SDK observed: SDK_INT=%d RESOURCES_SDK_INT=%d (no spoof)",
+         g_app_name, (int)sdk, (int)res_sdk);
 }
 
 static int (*o_sys_prop_get)(const char *, char *) = nullptr;
@@ -2842,16 +2857,289 @@ static bool install_trustattestor_prop_hook() {
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// v2.6.6: TrustAttestor L1 "executable anonymous mapping" filter
+// ---------------------------------------------------------------------------
+// TrustAttestor's FindMemory() (checker_runtime.cpp:591-707) flags any PROT_EXEC mapping
+// whose path does not start with '/', i.e. every anonymous executable VMA. Zygisk Next maps
+// libzygisk.so plus this module's own .so as bare anonymous images (no file, no path), so
+// both show up in the app's own /proc/self/maps reads and turn into
+// system.memory.executable_anonymous. The library imports neither libc open() nor fopen()
+// for those reads (they resolve inside its vendored syscall layer), so no PLT/GOT hook can
+// see them; the path literal itself is repointed instead.
+//
+// Every in-memory copy of "/proc/self/maps" inside libTrustAttestor.so is rewritten to a
+// short path that this module keeps fresh (atomic rename, background refresh). The served
+// snapshot is byte-identical to the real maps except that anonymous executable lines are
+// dropped - exactly the class the app flags - while path-backed mappings (the APK itself,
+// system libraries), [vdso] and every non-exec line stay intact, so the app's other maps
+// readers (APK identity, frida marker scan) keep working unchanged.
+static const char kMapsPathLiteral[] = "/proc/self/maps";   /* 15 chars + NUL */
+#define TA_MAPS_VIEW_SHM "/dev/shm/.ta1"                    /* 13 chars, app-writable tmpfs */
+#define TA_MAPS_VIEW_ALT "/dev/ta_maps"                     /* 12 chars, root symlink fallback */
+#define TA_MAPS_VIEW_REL ".ta_maps_view"                    /* real file inside the app data dir */
+
+static char g_trustattestor_data_dir[192];
+static char g_ta_maps_view_path[32];
+static char g_ta_maps_view_tmp[256];
+static bool g_ta_maps_view_published = false;
+static bool g_ta_maps_view_installed = false;
+
+/* Mirrors the app's own parse: an entry is "anonymous executable" when it holds PROT_EXEC
+ * and either has no path field at all or the path is [anon:...] / /dev/zero... */
+static bool ta_maps_line_dropped(const char *line, size_t len) {
+    if (!line || len < 8) return false;
+    size_t i = 0;
+    int field = 0;
+    size_t perms_at = 0;
+    size_t path_at = len;
+    for (; i < len; ++i) {
+        if (line[i] == ' ' || line[i] == '\t') continue;
+        if (field > 0 && (line[i - 1] == ' ' || line[i - 1] == '\t')) {
+            if (field == 2) perms_at = i;
+            if (field == 5) { path_at = i; break; }
+        }
+        if (i + 1 >= len || line[i + 1] == ' ' || line[i + 1] == '\t' ||
+            line[i + 1] == '\n') {
+            ++field;
+        }
+    }
+    if (perms_at + 2 >= len) return false;
+    if (line[perms_at + 2] != 'x') return false;             /* not executable */
+    if (path_at >= len) return true;                         /* unnamed anonymous exec */
+    if (line[path_at] == '[') return strncmp(line + path_at, "[anon:", 6) == 0;
+    if (line[path_at] == '/') return strncmp(line + path_at, "/dev/zero", 9) == 0;
+    return false;
+}
+
+static bool ta_build_filtered_maps(char **out_buf, size_t *out_len) {
+    *out_buf = nullptr;
+    *out_len = 0;
+    FILE *fp = fopen("/proc/self/maps", "re");
+    if (!fp) return false;
+    size_t cap = 1 << 16;
+    size_t used = 0;
+    char *buf = (char *)malloc(cap);
+    if (!buf) { fclose(fp); return false; }
+    char line[1024];
+    bool ok = true;
+    while (fgets(line, sizeof(line), fp)) {
+        size_t len = strlen(line);
+        if (ta_maps_line_dropped(line, len)) continue;
+        if (used + len + 1 > cap) {
+            size_t next = cap * 2;
+            char *grown = (char *)realloc(buf, next);
+            if (!grown) { ok = false; break; }
+            buf = grown;
+            cap = next;
+        }
+        memcpy(buf + used, line, len);
+        used += len;
+    }
+    fclose(fp);
+    if (!ok || used == 0) { free(buf); return false; }
+    buf[used] = '\0';
+    *out_buf = buf;
+    *out_len = used;
+    return true;
+}
+
+static bool ta_write_all(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n <= 0) {
+            if (n < 0 && errno == EINTR) continue;
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static bool ta_publish_maps_view() {
+    if (!g_ta_maps_view_path[0] || !g_ta_maps_view_tmp[0]) return false;
+    char *buf = nullptr;
+    size_t len = 0;
+    if (!ta_build_filtered_maps(&buf, &len)) return false;
+    int fd = open(g_ta_maps_view_tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd < 0) {
+        free(buf);
+        return false;
+    }
+    bool ok = ta_write_all(fd, buf, len);
+    close(fd);
+    free(buf);
+    if (!ok) {
+        unlink(g_ta_maps_view_tmp);
+        return false;
+    }
+    if (rename(g_ta_maps_view_tmp, g_ta_maps_view_path) != 0) {
+        unlink(g_ta_maps_view_tmp);
+        return false;
+    }
+    return true;
+}
+
+static void *ta_maps_view_worker(void *) {
+    for (;;) {
+        if (ta_publish_maps_view()) {
+            if (!g_ta_maps_view_published)
+                LOGI("[%s] maps view refreshed path=%s", g_app_name, g_ta_maps_view_path);
+            g_ta_maps_view_published = true;
+        } else if (!g_ta_maps_view_published) {
+            LOGW("[%s] maps view refresh failed path=%s", g_app_name, g_ta_maps_view_path);
+        }
+        usleep(400 * 1000);
+    }
+    return nullptr;
+}
+
+/* Reads the ELF headers of lib.path so file offsets can be translated to vaddrs. */
+static bool ta_file_offset_to_vaddr(FILE *fp, uint64_t file_off, uint64_t *out_vaddr) {
+    Elf64_Ehdr eh {};
+    if (!read_file_at(fp, 0, &eh, sizeof(eh))) return false;
+    if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_phentsize != sizeof(Elf64_Phdr))
+        return false;
+    for (uint16_t i = 0; i < eh.e_phnum && i < 64; ++i) {
+        Elf64_Phdr ph {};
+        if (!read_file_at(fp, eh.e_phoff + (uint64_t)i * eh.e_phentsize, &ph, sizeof(ph)))
+            return false;
+        if (ph.p_type != PT_LOAD) continue;
+        if (file_off < ph.p_offset || file_off >= ph.p_offset + ph.p_filesz) continue;
+        *out_vaddr = ph.p_vaddr + (file_off - ph.p_offset);
+        return true;
+    }
+    return false;
+}
+
+static bool ta_patch_maps_literals(const MappedLib &lib) {
+    FILE *fp = fopen(lib.path, "re");
+    if (!fp) return false;
+    if (fseek(fp, 0, SEEK_END) != 0) { fclose(fp); return false; }
+    long size = ftell(fp);
+    if (size <= 0 || size > (64 << 20)) { fclose(fp); return false; }
+    char *image = (char *)malloc((size_t)size);
+    if (!image) { fclose(fp); return false; }
+    if (!read_file_at(fp, 0, image, (size_t)size)) {
+        free(image);
+        fclose(fp);
+        return false;
+    }
+    const size_t needle_len = sizeof(kMapsPathLiteral) - 1;
+    const size_t replacement_cap = needle_len + 1;
+    char replacement[32] = {};
+    memcpy(replacement, g_ta_maps_view_path, strlen(g_ta_maps_view_path));
+    const long page_size = sysconf(_SC_PAGESIZE);
+    int patched = 0;
+    bool failed = false;
+    for (long pos = 0; pos + (long)needle_len <= size; ++pos) {
+        if (memcmp(image + pos, kMapsPathLiteral, needle_len) != 0) continue;
+        uint64_t vaddr = 0;
+        if (!ta_file_offset_to_vaddr(fp, (uint64_t)pos, &vaddr)) {
+            failed = true;
+            break;
+        }
+        uintptr_t dst = lib.base + (uintptr_t)vaddr;
+        int prot = 0;
+        if (!find_mapping_prot(kTrustAttestorLibName, dst, &prot)) {
+            failed = true;
+            break;
+        }
+        if (page_size > 0) {
+            uintptr_t page = dst & ~((uintptr_t)page_size - 1);
+            if (mprotect((void *)page, (size_t)page_size, PROT_READ | PROT_WRITE) != 0) {
+                failed = true;
+                break;
+            }
+            memcpy((void *)dst, replacement, replacement_cap);
+            __builtin___clear_cache((char *)page, (char *)page + page_size);
+            if (mprotect((void *)page, (size_t)page_size, prot) != 0)
+                LOGW("[%s] maps literal restore perms failed at %p", g_app_name, (void *)page);
+        }
+        ++patched;
+        pos += (long)needle_len - 1;
+    }
+    free(image);
+    fclose(fp);
+    if (failed || patched == 0) return false;
+    LOGI("[%s] maps literal repointed to %s (%d site(s))", g_app_name,
+         g_ta_maps_view_path, patched);
+    return true;
+}
+
+static bool install_trustattestor_maps_view() {
+    if (g_ta_maps_view_installed) return true;
+
+    bool use_shm = false;
+    int probe = open(TA_MAPS_VIEW_SHM, O_WRONLY | O_CREAT | O_CLOEXEC, 0644);
+    if (probe >= 0) {
+        close(probe);
+        unlink(TA_MAPS_VIEW_SHM);
+        use_shm = true;
+    }
+    if (use_shm) {
+        snprintf(g_ta_maps_view_path, sizeof(g_ta_maps_view_path), "%s", TA_MAPS_VIEW_SHM);
+        snprintf(g_ta_maps_view_tmp, sizeof(g_ta_maps_view_tmp), "%s.tmp", TA_MAPS_VIEW_SHM);
+    } else if (g_trustattestor_data_dir[0]) {
+        snprintf(g_ta_maps_view_path, sizeof(g_ta_maps_view_path), "%s", TA_MAPS_VIEW_ALT);
+        snprintf(g_ta_maps_view_tmp, sizeof(g_ta_maps_view_tmp), "%s/%s.tmp",
+                 g_trustattestor_data_dir, TA_MAPS_VIEW_REL);
+    } else {
+        LOGW("[%s] maps view path unavailable (no %s, no data dir)", g_app_name,
+             TA_MAPS_VIEW_SHM);
+        return false;
+    }
+
+    if (!ta_publish_maps_view()) {
+        LOGW("[%s] maps view publish failed path=%s", g_app_name, g_ta_maps_view_path);
+        return false;
+    }
+    // Verify the app can actually read the view through the path we are about to install.
+    // If it cannot (missing /dev/ta_maps symlink, denied tmpfs), the literal is left alone:
+    // the app keeps reading the real maps and reports the finding instead of failing its
+    // own maps checks.
+    int verify = open(g_ta_maps_view_path, O_RDONLY | O_CLOEXEC);
+    if (verify < 0) {
+        LOGW("[%s] maps view not readable at %s; literal left untouched", g_app_name,
+             g_ta_maps_view_path);
+        return false;
+    }
+    close(verify);
+    g_ta_maps_view_installed = true;
+    g_ta_maps_view_published = true;
+
+    pthread_t t;
+    if (pthread_create(&t, nullptr, ta_maps_view_worker, nullptr) == 0)
+        pthread_detach(t);
+    else
+        LOGW("[%s] maps view worker not started", g_app_name);
+
+    MappedLib lib {};
+    if (!find_mapped_lib(kTrustAttestorLibName, &lib)) {
+        LOGW("[%s] %s not mapped yet; maps literal not repointed", g_app_name,
+             kTrustAttestorLibName);
+        return true;
+    }
+    if (!ta_patch_maps_literals(lib))
+        LOGW("[%s] maps literal repoint failed", g_app_name);
+    return true;
+}
+
 static void *trustattestor_hook_worker(void *) {
     for (int attempt = 0; attempt < 400; ++attempt) {
         if (install_trustattestor_prop_hook()) {
             LOGI("[%s] %s property hook ready", g_app_name, kTrustAttestorLibName);
+            if (!install_trustattestor_maps_view())
+                LOGW("[%s] maps view not installed", g_app_name);
             return nullptr;
         }
         if (g_trustattestor_hook_done) break;
         usleep(50 * 1000);
     }
     LOGW("[%s] %s property hook not installed", g_app_name, kTrustAttestorLibName);
+    if (!install_trustattestor_maps_view())
+        LOGW("[%s] maps view not installed", g_app_name);
     return nullptr;
 }
 
@@ -2879,7 +3167,7 @@ static void install_jni_hooks(JNIEnv *env) {
         return;
     }
 
-    install_inventory_sdk_spoof(env);
+    observe_runtime_sdk(env);
 
     JNINativeMethod sp[] = {
         { "native_get", "(Ljava/lang/String;)Ljava/lang/String;", (void *)h_sp_get1 },
@@ -3042,6 +3330,17 @@ private:
         return hit;
     }
 
+    // v2.6.6: copy a jstring into a fixed buffer (null-safe).
+    static void jstr_copy_into(JNIEnv *e, jstring s, char *out, size_t out_max) {
+        if (!out || out_max == 0) return;
+        out[0] = '\0';
+        if (!e || !s) return;
+        const char *c = e->GetStringUTFChars(s, nullptr);
+        if (!c) return;
+        snprintf(out, out_max, "%s", c);
+        e->ReleaseStringUTFChars(s, c);
+    }
+
     bool should_install(JNIEnv *e, zygisk::AppSpecializeArgs *args) {
         if (!e || !args) return false;
 
@@ -3068,6 +3367,10 @@ private:
         if (jstr_eq(e, args->nice_name, "com.lingqing.trustattestor")) {
             g_target_trustattestor = true;
             snprintf(g_app_name, sizeof(g_app_name), "trustattestor");
+            // v2.6.6: keep the data dir for the maps-view fallback path
+            // (/dev/ta_maps -> <data dir>/.ta_maps_view).
+            jstr_copy_into(e, args->app_data_dir, g_trustattestor_data_dir,
+                           sizeof(g_trustattestor_data_dir));
             return true;
         }
         if (jstr_has(e, args->app_data_dir, "com.lingqing.trustattestor")) {

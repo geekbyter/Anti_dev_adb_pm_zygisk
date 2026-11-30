@@ -1,7 +1,7 @@
 id=anti_dev_pm_zygisk
 name=Anti-Dev-Adb-pm
-version=v2.6.7
-versionCode=20607
+version=v2.6.8
+versionCode=20608
 author=geekbyte
-description=Target-scoped observation bypass for DuckDetector and TrustAttestor: Duck ADB Runtime USB_STATE sticky-broadcast flag cleared on the Binder reply, TrustAttestor (com.lingqing.trustattestor) ADB property profile via a direct GOT patch in libTrustAttestor.so, capability/feature bridge realignment, per-bridge hook diagnostics, USB/ADB property row hiding, robust libc property reads, refreshed native snapshot payloads, plus MIUI/HyperOS inventory appop fixer and SDK fallback. No pm hide, no ADB disable, no property-area writes.
+description=Target-scoped observation bypass for DuckDetector and TrustAttestor: Duck ADB Runtime USB_STATE sticky-broadcast flag cleared on the Binder reply, TrustAttestor (com.lingqing.trustattestor) ADB property profile via a direct GOT patch in libTrustAttestor.so, TrustAttestor L1 anonymous-exec maps view (its /proc/self/maps path literal is repointed to a filtered, atomically refreshed snapshot that keeps every path-backed line intact), capability/feature bridge realignment, per-bridge hook diagnostics, USB/ADB property row hiding, robust libc property reads, refreshed native snapshot payloads, plus MIUI/HyperOS inventory appop fixer. v2.6.8 removes the Build.VERSION.SDK_INT spoof: DuckDetector's Build-property consistency probe treats SDK_INT vs ro.build.version.sdk divergence as a DANGER signal, and the spoof was manufacturing exactly that mismatch (3 -> 1 property signals, verified on device). No pm hide, no ADB disable, no property-area writes.
 updateJson=

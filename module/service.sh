@@ -57,3 +57,10 @@ fi
 worker_pid="$!"
 printf '%s\n' "$worker_pid" > "$PID_FILE"
 logi "inventory worker launched: pid=$worker_pid"
+
+# v2.6.6: same fallback as post-fs-data (idempotent, in case /data was not ready earlier).
+TA_DATA_DIR="/data/data/com.lingqing.trustattestor"
+if [ -d "$TA_DATA_DIR" ] && [ ! -e /dev/ta_maps ]; then
+    ln -sfn "$TA_DATA_DIR/.ta_maps_view" /dev/ta_maps >/dev/null 2>&1 && \
+        logi "trustattestor maps view symlink created from service.sh: /dev/ta_maps"
+fi

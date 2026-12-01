@@ -74,7 +74,7 @@
 
 #include "zygisk.hpp"
 
-#define MODULE_VERSION "v2.6.8"
+#define MODULE_VERSION "v2.6.9"
 #define LOG_TAG "DuckVisBypass"
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO,  LOG_TAG, __VA_ARGS__)
 #define LOGW(...) __android_log_print(ANDROID_LOG_WARN,  LOG_TAG, __VA_ARGS__)
@@ -86,6 +86,31 @@
 
 #ifndef PROP_VALUE_MAX
 #define PROP_VALUE_MAX 92
+#endif
+
+/*
+ * v2.6.9: buffer size for the READ side only.
+ *
+ * PROP_VALUE_MAX (92) is bionic's limit for a single property value and is
+ * the right size for anything we hand back to a caller that uses the
+ * libc property APIs. It must NOT be used for the buffers that receive a
+ * raw value, because the platform can return values longer than 92 bytes:
+ * ro.build.version.known_codenames is 285 bytes on this device.
+ *
+ * Truncating those values made DuckDetector see a short libc value while
+ * the framework constant held the full set, and its
+ * BuildPropertyConsistencyProbe reported
+ *   "ro.build.version.known_codenames <> Build.VERSION.KNOWN_CODENAMES: Mismatch"
+ * as a DANGER signal (severity is hardcoded to DANGER for that channel,
+ * so it cannot be downgraded - it has to be eliminated).
+ *
+ * __system_property_read_callback() hands the callback the complete value;
+ * the truncation was entirely self-inflicted. Reading into a larger buffer
+ * restores the real value and removes the mismatch. It also reads better:
+ * a value clipped at exactly 91 bytes is itself a tell.
+ */
+#ifndef PROP_READ_BUF_MAX
+#define PROP_READ_BUF_MAX 1024
 #endif
 
 #ifndef PROP_NAME_MAX
@@ -339,7 +364,13 @@ static int read_real_system_property(const char *name, char *value) {
     if (real_find && real_read_cb) {
         const void *info = real_find(name);
         if (info) {
-            PropReadCtx ctx{value, PROP_VALUE_MAX};
+            /*
+             * v2.6.9: use the read-side buffer size here. The callback delivers
+             * the complete value; clipping it to PROP_VALUE_MAX produced a
+             * 91-byte ro.build.version.known_codenames and made DuckDetector
+             * report a DANGER "Property source mismatch".
+             */
+            PropReadCtx ctx{value, PROP_READ_BUF_MAX};
             real_read_cb(info, prop_read_into_ctx, &ctx);
             if (value[0] != '\0') return (int)strlen(value);
         }
@@ -521,13 +552,21 @@ static int h_sys_prop_get(const char *name, char *value) {
         errno = ENOSYS;
         return 0;
     }
-    char real[PROP_VALUE_MAX] = {};
+    /* v2.6.9: read-side buffers use PROP_READ_BUF_MAX (see the note next to
+     * PROP_READ_BUF_MAX). The write side still uses PROP_VALUE_MAX via
+     * copy_prop(), because that is what the libc property API expects. */
+    char real[PROP_READ_BUF_MAX] = {};
     int rc = o_sys_prop_get(name, real);
-    char spoofed[PROP_VALUE_MAX] = {};
+    char spoofed[PROP_READ_BUF_MAX] = {};
     if (make_spoof_prop_value(name, real, spoofed, sizeof(spoofed))) {
         return copy_prop(value, spoofed);
     }
-    if (value) copy_prop(value, real);
+    if (value) {
+        size_t n = strlen(real);
+        if (n >= PROP_READ_BUF_MAX) n = PROP_READ_BUF_MAX - 1;
+        memcpy(value, real, n);
+        value[n] = '\0';
+    }
     return rc;
 }
 
@@ -1463,11 +1502,16 @@ static bool append_prop_line(JNIEnv *env, jobjectArray keys, jsize i,
         env->DeleteLocalRef(key);
         return false;
     }
-    char real[PROP_VALUE_MAX] = {};
-    char value[PROP_VALUE_MAX] = {};
+    /* v2.6.9: read-side buffers use PROP_READ_BUF_MAX so long values
+     * (ro.build.version.known_codenames = 285 bytes) are not truncated. */
+    char real[PROP_READ_BUF_MAX] = {};
+    char value[PROP_READ_BUF_MAX] = {};
     (void)read_real_system_property(name, real);
     if (!make_spoof_prop_value(name, real, value, sizeof(value))) {
-        copy_prop(value, real);
+        size_t n = strlen(real);
+        if (n >= sizeof(value)) n = sizeof(value) - 1;
+        memcpy(value, real, n);
+        value[n] = '\0';
     }
 
     if (is_usb_config_prop(name) && g_hide_adb_usb_rows) {
@@ -1476,7 +1520,8 @@ static bool append_prop_line(JNIEnv *env, jobjectArray keys, jsize i,
         return false;
     }
 
-    char line[PROP_NAME_MAX + PROP_VALUE_MAX + 16];
+    /* v2.6.9: line buffer must hold the full value now. */
+    char line[PROP_NAME_MAX + PROP_READ_BUF_MAX + 16];
     snprintf(line, sizeof(line), "PROP=%s|%s\n", name, value);
     append_text(out, out_max, pos, line);
     const bool non_blank = value[0] != '\0';
